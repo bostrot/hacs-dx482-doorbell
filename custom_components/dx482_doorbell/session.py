@@ -9,7 +9,10 @@ Lifecycle of a video/unlock session:
   3. We send the monitor code -> the doorbell pushes H.264 RTP to our video port.
   4. Control commands (unlock, light) are sent on the same proxy link.
   5. RTP is depacketized to Annex-B H.264 and served on local TCP ports to ffmpeg consumers.
-A ring is an INVITE *from* the doorbell to us (it calls the phone account).
+A ring is an INVITE *from* the doorbell to us (it calls the phone account).  For a ring the
+doorbell logs in to the proxy on its own, usually just after the INVITE but on slow Wi-Fi also
+before it, and it never confirms our answer with an ACK.  So the proxy login, not the ACK, is
+what makes a ring call usable.
 """
 
 from __future__ import annotations
@@ -37,6 +40,10 @@ EventCallback = Callable[[str, Any], None]
 
 VIDEO_STALE = 5.0            # seconds without a video packet after which the stream counts as stopped
 VIDEO_FIRST_PACKET = 10.0    # seconds to wait for a picture before warning that none arrives
+RING_LOGIN_WAIT = 12.0       # seconds the doorbell gets to log in to the proxy after a ring
+RING_ACK_WAIT = 4.0          # per try: seconds to wait for the answer to the video request ...
+RING_PICTURE_WAIT = 3.0      # ... and then for the first video packet
+RING_REPEAT = 32.0           # an INVITE with the same Call-ID within this time is a UDP repeat
 
 
 class _SipProtocol(asyncio.DatagramProtocol):
@@ -105,7 +112,10 @@ class DX482Session:
         self._pending_acks: dict[int, asyncio.Future] = {}
         self._ctrl_locks: dict[int, asyncio.Lock] = {}  # one command per sub-command at a time
         self._dialog: vdp.Dialog | None = None
-        self._incoming: dict[str, str] | None = None   # headers of the doorbell's INVITE (ring)
+        self._incoming: dict[str, Any] | None = None   # the doorbell's INVITE (ring) we answered
+        self._ring_task: asyncio.Task | None = None
+        self._ring_answer: tuple[str, float, bytes] | None = None  # Call-ID, time, last response
+        self._link_call: str | None = None   # Call-ID of our own call the proxy link belongs to
         self._video_on = False
         self._consumers: dict[int, dict[str, Any]] = {}  # tcp port -> {server, writers}
         self._sps: bytes | None = None
@@ -145,6 +155,8 @@ class DX482Session:
     async def stop(self) -> None:
         if self._idle_task:
             self._idle_task.cancel()
+        if self._ring_task:
+            self._ring_task.cancel()
         await self.hangup()
         if self._server:
             self._server.close()
@@ -202,7 +214,11 @@ class DX482Session:
             _LOGGER.debug("SIP -> %s: %s", addr, rsp.decode("utf-8", "replace").replace("\r\n", " | ")[:400])
             self._sip_send(rsp, addr)
             if method == "REGISTER" and addr[0] == self.device_ip:
-                if (self._dialog is not None or self._incoming is not None) and not self._logged_in.is_set():
+                if (
+                    (self._dialog is not None or self._incoming is not None)
+                    and not self._logged_in.is_set()
+                    and not self._ring_login_pending()
+                ):
                     _LOGGER.debug("doorbell re-registered without a proxy link; clearing stale call state")
                     self._end_call(notify=True)
                 first_time = self.registered_at is None
@@ -212,27 +228,58 @@ class DX482Session:
         elif method == "INVITE":
             self._on_incoming_invite(text, addr)
         elif method == "ACK":
-            if self._incoming and not self._call_established.is_set():
+            if (
+                self._incoming
+                and vdp.sip_header(text, "Call-ID") == self._incoming["call_id"]
+                and not self._call_established.is_set()
+            ):
                 self._call_established.set()
                 self._emit(EVENT_CALL, "established")
         elif method == "BYE":
             self._sip_send(vdp.sip_response(text, 200, "OK"), addr)
-            self._end_call(notify=True)
+            self._on_bye(vdp.sip_header(text, "Call-ID"))
         elif method == "CANCEL":
             self._sip_send(vdp.sip_response(text, 200, "OK"), addr)
-            self._incoming = None
+            if self._incoming and vdp.sip_header(text, "Call-ID") == self._incoming["call_id"]:
+                self._incoming = None
         else:
             self._sip_send(vdp.sip_response(text, 200, "OK"), addr)
 
+    def _on_bye(self, call_id: str | None) -> None:
+        """End only the call that is meant: a ring and our own call can overlap."""
+        dlg, inc = self._dialog, self._incoming
+        if inc is not None and call_id == inc["call_id"]:
+            if dlg is None:
+                self._end_call(notify=True)
+            else:
+                self._incoming = None
+        elif dlg is not None and call_id == dlg.call_id:
+            if inc is None and self._link_call == dlg.call_id:
+                self._end_call(notify=True)
+                return
+            # The doorbell ends our call because of a ring. Keep the ring and its proxy link.
+            self._dialog = None
+            self._call_established.clear()
+            if self._link_call == dlg.call_id:
+                self._close_link("call ended")
+            self._emit(EVENT_CALL, "ended")
+
     def _on_incoming_invite(self, text: str, addr: tuple[str, int]) -> None:
         """The doorbell button was pressed: it calls the phone account through 'the cloud' (us)."""
+        call_id = vdp.sip_header(text, "Call-ID") or ""
+        if self._ring_answer is not None:
+            last_id, at, answer = self._ring_answer
+            if call_id == last_id and time.monotonic() - at < RING_REPEAT:
+                self._sip_send(answer, addr)
+                return
         self.last_ring_at = time.time()
         self._touch()
         self._sip_send(vdp.sip_response(text, 100, "Trying"), addr)
         ringing = vdp.sip_response(text, 180, "Ringing")
         self._sip_send(ringing, addr)
+        self._ring_answer = (call_id, time.monotonic(), ringing)
         self._emit(EVENT_RING, {"from": vdp.sip_header(text, "From")})
-        if not self.auto_answer or self._dialog is not None:
+        if not self.auto_answer:
             return
         # Answer so the doorbell opens its proxy link and we can stream / unlock.
         sdp = vdp.sdp_offer(self.local_ip, self.audio_port, self.video_port)
@@ -242,13 +289,26 @@ class DX482Session:
             sdp,
         )
         to_tag = re.search(rb"^To:.*?;tag=([^\s;>]+)", rsp, re.M)
+        self._ring_answer = (call_id, time.monotonic(), rsp)
         self._incoming = {
+            "call_id": call_id,
+            "at": time.monotonic(),
             "text": text,
             "addr": addr,
             "to_tag": to_tag.group(1).decode() if to_tag else "",
         }
         self._sip_send(rsp, addr)
         self._emit(EVENT_CALL, "calling")
+        dlg = self._dialog
+        if dlg is not None and not dlg.established:
+            # Our own call crossed the ring; the doorbell will not take it any more.
+            self._sip_send(dlg.cancel(), dlg.remote_addr or (self.device_ip, self.device_sip_port))
+            self._dialog = None
+            self._link_call = None
+            if self._lock.locked():
+                self._call_failed = "the doorbell is ringing"
+                self._call_established.set()  # wake waiter; it goes on with the ring's call
+        self._start_ring_video()
 
     def _on_sip_response(self, text: str, first: str, addr) -> None:
         dlg = self._dialog
@@ -311,13 +371,20 @@ class DX482Session:
             _LOGGER.debug("proxy login acct=%s rel=%s", info.acct, info.rel_acct)
             writer.write(vdp.login_ok(frame, self.audio_port, self.video_port))
             await writer.drain()
+            self._set_video(False)  # a new link sends nothing until it is asked
+            # The first link after our own call belongs to that call. Any other one is for a
+            # ring, whose INVITE may still be on its way.
+            dlg = self._dialog
+            if dlg is not None and not dlg.linked:
+                dlg.linked = True
+                self._link_call = dlg.call_id
+            else:
+                self._link_call = None
             self._logged_in.set()
             self._touch()
             self._emit(EVENT_PROXY, "logged_in")
-            if self._incoming is not None:
-                # We answered the doorbell's own (ring) call: start video right away so a
-                # snapshot/notification is warm and fast.
-                self._loop.create_task(self._auto_video())
+            if self._incoming is not None and (self._ring_task is None or self._ring_task.done()):
+                self._start_ring_video()
         elif vdp.is_device_cmd(frame):
             writer.write(vdp.CMD_STATUS_OK)
             await writer.drain()
@@ -502,6 +569,8 @@ class DX482Session:
         """Make sure a call with the doorbell is up and its proxy link is logged in."""
         async with self._lock:
             self._touch()
+            if await self._join_ring():
+                return
             if self._call_established.is_set() and self._logged_in.is_set():
                 return
             if (self._dialog is not None or self._incoming is not None) and not self._logged_in.is_set():
@@ -522,6 +591,12 @@ class DX482Session:
                 self._sip_send(dlg.invite(sdp), (self.device_ip, self.device_sip_port))
             try:
                 await asyncio.wait_for(self._call_established.wait(), timeout)
+                if self._call_failed and self._incoming is not None:
+                    self._call_failed = None
+                    self._call_established.clear()
+                    if await self._join_ring():
+                        return
+                    raise ConnectionError("the doorbell is ringing but did not connect to the proxy")
                 if self._call_failed:
                     raise ConnectionError(f"doorbell rejected call: {self._call_failed}")
                 await asyncio.wait_for(self._logged_in.wait(), timeout)
@@ -529,14 +604,55 @@ class DX482Session:
                 await self._hangup_locked()
                 raise TimeoutError("doorbell did not answer / connect to proxy") from err
 
-    async def _auto_video(self) -> None:
-        try:
-            async with self._video_lock:
-                # Only for the ring call that is up now; never place a call from here.
-                if self._incoming is not None and not self._picture_arriving():
-                    await self._open_video()
-        except (TimeoutError, ConnectionError, OSError) as err:
-            _LOGGER.debug("auto video after ring failed: %s", err)
+    def _ring_login_pending(self) -> bool:
+        inc = self._incoming
+        return (
+            inc is not None
+            and not self._logged_in.is_set()
+            and time.monotonic() - inc["at"] < RING_LOGIN_WAIT
+        )
+
+    async def _join_ring(self) -> bool:
+        """Use the call of a ring if there is one; True once its proxy link is up."""
+        if self._ring_login_pending():
+            left = RING_LOGIN_WAIT - (time.monotonic() - self._incoming["at"])
+            try:
+                await asyncio.wait_for(self._logged_in.wait(), left)
+            except asyncio.TimeoutError:
+                return False
+        return self._incoming is not None and self._logged_in.is_set()
+
+    def _start_ring_video(self) -> None:
+        """Start video as soon as possible so the snapshot for the notification is fast."""
+        if self._ring_task is not None:
+            self._ring_task.cancel()
+        self._ring_task = self._loop.create_task(self._ring_video(self._incoming))
+
+    async def _ring_video(self, inc: dict[str, Any]) -> None:
+        """Bring up the picture for a ring: two tries on whatever link the doorbell offers."""
+        reason = ""
+        for _ in range(2):
+            try:
+                await asyncio.wait_for(self._logged_in.wait(), RING_LOGIN_WAIT)
+            except asyncio.TimeoutError:
+                reason = "the doorbell did not open its media link"
+                break
+            if self._incoming is not inc:
+                return  # the ring is over
+            try:
+                async with self._video_lock:
+                    if not self._picture_arriving():
+                        await self._open_video(RING_ACK_WAIT)
+                reason = "no video packets arrived"
+            except (TimeoutError, ConnectionError, OSError) as err:
+                reason = str(err)
+                continue
+            waited = time.monotonic()
+            while time.monotonic() - waited < RING_PICTURE_WAIT:
+                if self._picture_arriving():
+                    return
+                await asyncio.sleep(0.05)
+        _LOGGER.warning("Ring without a picture: %s", reason)
 
     async def start_video(self) -> None:
         """Ask for video unless a picture is already arriving."""
@@ -550,10 +666,10 @@ class DX482Session:
             await self.ensure_call()
             await self._open_video()
 
-    async def _open_video(self) -> None:
+    async def _open_video(self, timeout: float = 5.0) -> None:
         self._video_sent_at = time.monotonic()
         try:
-            await self._send_ctrl(vdp.ctrl_open_video(self.mon_code))
+            await self._send_ctrl(vdp.ctrl_open_video(self.mon_code), timeout)
         except BaseException as err:
             if not isinstance(err, TimeoutError) or not self._picture_arriving():
                 self._video_sent_at = None
@@ -607,14 +723,18 @@ class DX482Session:
         self._incoming = None
         self._call_established.clear()
         self._call_failed = None
-        self._fail_pending("call ended")
+        self._close_link("call ended")
+        if notify:
+            self._emit(EVENT_CALL, "ended")
+
+    def _close_link(self, reason: str) -> None:
+        self._fail_pending(reason)
         self._set_video(False)
         if self._proxy_writer is not None:
             self._proxy_writer.close()
             self._proxy_writer = None
+        self._link_call = None
         self._logged_in.clear()
-        if notify:
-            self._emit(EVENT_CALL, "ended")
 
     async def _idle_loop(self) -> None:
         while True:
