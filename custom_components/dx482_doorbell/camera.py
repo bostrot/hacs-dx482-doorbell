@@ -38,8 +38,7 @@ class DX482Camera(DX482Entity, Camera):
         return self.session.video_active
 
     async def _ensure_video(self) -> None:
-        if not self.session.video_active:
-            await self.session.start_video()
+        await self.session.start_video()  # returns at once while a picture is arriving
 
     async def async_camera_image(self, width: int | None = None, height: int | None = None) -> bytes | None:
         try:

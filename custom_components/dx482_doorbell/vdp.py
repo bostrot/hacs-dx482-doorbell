@@ -101,11 +101,14 @@ def ack_sub(frame: bytes) -> int:
     return struct.unpack_from("<H", frame, 4)[0]
 
 
+_ACK_HEADER = re.compile(rb"\x11\x10..[\x01-\x07]\x00", re.S)
+
+
 def split_frames(chunk: bytes) -> list[bytes]:
     """Split one TCP read into protocol frames.
 
-    Observed sizes: login 84 B; device status frame 8 + u16@6 (= 14 B); control
-    acks are variable and always the last thing in a read, so they take the rest.
+    Observed sizes: login 84 B; device status frame 8 + u16@6 (= 14 B). Control acks
+    have no length field: they run up to the next ack header or the end of the read.
     """
     frames: list[bytes] = []
     i = 0
@@ -116,6 +119,8 @@ def split_frames(chunk: bytes) -> list[bytes]:
         elif is_device_cmd(rest) and len(rest) >= 8:
             n = max(8, 8 + struct.unpack_from("<H", rest, 6)[0])
             n = min(n, len(rest))
+        elif is_ctrl_ack(rest) and (nxt := _ACK_HEADER.search(rest, 6)):
+            n = nxt.start()
         else:
             n = len(rest)
         frames.append(rest[:n])

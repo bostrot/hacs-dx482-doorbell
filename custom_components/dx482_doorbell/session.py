@@ -3,7 +3,7 @@
 Pure asyncio, no Home Assistant imports, so it can be exercised standalone.
 
 Lifecycle of a video/unlock session:
-  1. We INVITE the doorbell directly (udp/5069) as the "phone" identity.
+  1. We INVITE the doorbell directly (udp/5069 by default) as the "phone" identity.
   2. The doorbell answers and connects to our media proxy (tcp/8850), logs in,
      sends a status frame which we acknowledge.
   3. We send the monitor code -> the doorbell pushes H.264 RTP to our video port.
@@ -34,6 +34,9 @@ EVENT_VIDEO = "video"        # data: "on" | "off"
 EVENT_REGISTERED = "registered"
 
 EventCallback = Callable[[str, Any], None]
+
+VIDEO_STALE = 5.0            # seconds without a video packet after which the stream counts as stopped
+VIDEO_FIRST_PACKET = 10.0    # seconds to wait for a picture before warning that none arrives
 
 
 class _SipProtocol(asyncio.DatagramProtocol):
@@ -100,6 +103,7 @@ class DX482Session:
         self._call_established = asyncio.Event()
         self._call_failed: str | None = None
         self._pending_acks: dict[int, asyncio.Future] = {}
+        self._ctrl_locks: dict[int, asyncio.Lock] = {}  # one command per sub-command at a time
         self._dialog: vdp.Dialog | None = None
         self._incoming: dict[str, str] | None = None   # headers of the doorbell's INVITE (ring)
         self._video_on = False
@@ -109,6 +113,10 @@ class DX482Session:
         self.video_resolution: tuple[int, int, int] | None = None  # (w, h, profile_idc)
         self._fu_type = 0
         self._lock = asyncio.Lock()
+        self._video_lock = asyncio.Lock()
+        self._video_sent_at: float | None = None   # when this call was asked for video
+        self._last_video_packet = 0.0
+        self._hangups = 0
         self._last_activity = 0.0
         self._idle_task: asyncio.Task | None = None
         self.registered_at: float | None = None
@@ -275,6 +283,7 @@ class DX482Session:
         _LOGGER.debug("proxy client %s", peer)
         if self._proxy_writer is not None and not self._proxy_writer.is_closing():
             self._proxy_writer.close()
+        self._fail_pending("doorbell opened a new proxy link")
         self._proxy_writer = writer
         self._emit(EVENT_PROXY, "connected")
         try:
@@ -290,6 +299,7 @@ class DX482Session:
             if self._proxy_writer is writer:
                 self._proxy_writer = None
                 self._logged_in.clear()
+                self._fail_pending("doorbell closed the proxy link")
                 self._set_video(False)
                 self._emit(EVENT_PROXY, "disconnected")
             writer.close()
@@ -322,16 +332,33 @@ class DX482Session:
         if writer is None or writer.is_closing():
             raise ConnectionError("doorbell proxy link is not connected")
         sub = int.from_bytes(frame[4:6], "little")
-        fut: asyncio.Future = self._loop.create_future()
-        self._pending_acks[sub] = fut
-        writer.write(frame)
-        await writer.drain()
-        self._touch()
-        try:
-            return await asyncio.wait_for(fut, timeout)
-        except asyncio.TimeoutError as err:
-            self._pending_acks.pop(sub, None)
-            raise TimeoutError(f"no ack for control sub={sub}") from err
+        # An ack only names its sub-command, so a second command of the same kind has to
+        # wait for the first one's answer. Other kinds (e.g. unlock during video) do not.
+        async with self._ctrl_locks.setdefault(sub, asyncio.Lock()):
+            if writer is not self._proxy_writer or writer.is_closing():
+                # Never carry a waiting command (an unlock!) over into a later call.
+                raise ConnectionError("call ended before the command was sent")
+            fut: asyncio.Future = self._loop.create_future()
+            self._pending_acks[sub] = fut
+            try:
+                writer.write(frame)
+                await writer.drain()
+                self._touch()
+                return await asyncio.wait_for(fut, timeout)
+            except asyncio.TimeoutError as err:
+                raise TimeoutError(f"no ack for control sub={sub}") from err
+            finally:
+                if self._pending_acks.get(sub) is fut:
+                    del self._pending_acks[sub]
+                if fut.done() and not fut.cancelled():
+                    fut.exception()  # mark as retrieved if drain() failed first
+
+    def _fail_pending(self, reason: str) -> None:
+        """The link is gone: tell everyone waiting for an ack now instead of at the timeout."""
+        pending, self._pending_acks = self._pending_acks, {}
+        for fut in pending.values():
+            if not fut.done():
+                fut.set_exception(ConnectionError(reason))
 
     # ------------------------------------------------------------------ RTP -> H.264 fan-out
     def _on_rtp(self, kind: str, data: bytes, addr) -> None:
@@ -339,6 +366,7 @@ class DX482Session:
             return
         self.rtp_video_packets += 1
         self.last_rtp_at = time.time()
+        self._last_video_packet = time.monotonic()
         if not self._video_on and self._logged_in.is_set():
             self._set_video(True)
         nal = self._depacketize(data)
@@ -401,7 +429,32 @@ class DX482Session:
                 except (ConnectionError, OSError):
                     cons["writers"].discard(w)
 
+    def _picture_arriving(self) -> bool:
+        """Video was requested in this call and packets are really coming in."""
+        return (
+            self._video_on
+            and self._video_sent_at is not None
+            and self._last_video_packet >= self._video_sent_at
+            and time.monotonic() - self._last_video_packet < VIDEO_STALE
+        )
+
+    def _check_video(self) -> None:
+        now = time.monotonic()
+        if self._video_on:
+            if now - self._last_video_packet >= VIDEO_STALE:
+                _LOGGER.debug("video packets stopped")
+                self._set_video(False)
+        elif self._video_sent_at is not None and now - self._video_sent_at >= VIDEO_FIRST_PACKET:
+            _LOGGER.warning(
+                "The doorbell accepted the video request but sends no picture; "
+                "check the monitor code (often 0x34) and that UDP port %d is reachable",
+                self.video_port,
+            )
+            self._video_sent_at = None
+
     def _set_video(self, on: bool) -> None:
+        if not on:
+            self._video_sent_at = None
         if self._video_on != on:
             self._video_on = on
             self._emit(EVENT_VIDEO, "on" if on else "off")
@@ -478,13 +531,34 @@ class DX482Session:
 
     async def _auto_video(self) -> None:
         try:
-            await self._send_ctrl(vdp.ctrl_open_video(self.mon_code))
+            async with self._video_lock:
+                # Only for the ring call that is up now; never place a call from here.
+                if self._incoming is not None and not self._picture_arriving():
+                    await self._open_video()
         except (TimeoutError, ConnectionError, OSError) as err:
             _LOGGER.debug("auto video after ring failed: %s", err)
 
     async def start_video(self) -> None:
-        await self.ensure_call()
-        await self._send_ctrl(vdp.ctrl_open_video(self.mon_code))
+        """Ask for video unless a picture is already arriving."""
+        hangups = self._hangups
+        async with self._video_lock:
+            if self._hangups != hangups:
+                raise ConnectionError("call was hung up")
+            if self._picture_arriving():
+                self._touch()
+                return
+            await self.ensure_call()
+            await self._open_video()
+
+    async def _open_video(self) -> None:
+        self._video_sent_at = time.monotonic()
+        try:
+            await self._send_ctrl(vdp.ctrl_open_video(self.mon_code))
+        except BaseException as err:
+            if not isinstance(err, TimeoutError) or not self._picture_arriving():
+                self._video_sent_at = None
+                raise
+            _LOGGER.debug("no ack for the video request, but the picture is arriving")
 
     async def unlock(self, index: int = 1) -> None:
         await self.ensure_call()
@@ -496,6 +570,7 @@ class DX482Session:
         await self._send_ctrl(vdp.ctrl_light(index))
 
     async def hangup(self) -> None:
+        self._hangups += 1
         async with self._lock:
             await self._hangup_locked()
 
@@ -532,6 +607,7 @@ class DX482Session:
         self._incoming = None
         self._call_established.clear()
         self._call_failed = None
+        self._fail_pending("call ended")
         self._set_video(False)
         if self._proxy_writer is not None:
             self._proxy_writer.close()
@@ -543,6 +619,7 @@ class DX482Session:
     async def _idle_loop(self) -> None:
         while True:
             await asyncio.sleep(2)
+            self._check_video()
             if (self._dialog is None and self._incoming is None) or self._consumers:
                 continue
             if time.monotonic() - self._last_activity > self.idle_timeout:
