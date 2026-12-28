@@ -9,7 +9,12 @@
           "local_ip": "This Home Assistant host's LAN IP",
           "device_account": "Doorbell SIP account (e.g. 64000002db48)",
           "phone_account": "Phone/divert SIP account (e.g. 6e000002db48)",
-          "mon_code": "Monitor code (e.g. 0x34)"
+          "mon_code": "Monitor code (e.g. 0x34)",
+          "device_sip_port": "SIP port of the doorbell"
+        },
+        "data_description": {
+          "mon_code": "Often 0x34. This is not always the [monCode] value from sipcfg.cfg.",
+          "device_sip_port": "The UDP port the doorbell itself listens on: 5069 on the DX482, 5068 on some other models. Not the port of Home Assistant."
         }
       }
     },
@@ -26,15 +31,20 @@
         "title": "DX482 options",
         "data": {
           "mon_code": "Monitor code",
+          "device_sip_port": "SIP port of the doorbell",
           "idle_timeout": "End call after idle (seconds)",
           "auto_answer": "Auto-answer when the doorbell rings (enables video/unlock during the ring)",
           "relay_count": "Number of door relays",
-          "sip_port": "SIP port (doorbell [server] port)",
+          "sip_port": "SIP port of Home Assistant (doorbell [server] port)",
           "proxy_port": "Media proxy port",
           "audio_port": "Audio RTP port",
           "video_port": "Video RTP port",
           "ring_poll": "Ring detection via call log (works without divert)",
           "ring_poll_interval": "Ring poll interval (seconds)"
+        },
+        "data_description": {
+          "mon_code": "Often 0x34. This is not always the [monCode] value from sipcfg.cfg.",
+          "device_sip_port": "The UDP port the doorbell itself listens on: 5069 on the DX482, 5068 on some other models."
         }
       }
     }

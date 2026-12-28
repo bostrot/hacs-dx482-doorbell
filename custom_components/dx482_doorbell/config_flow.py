@@ -18,6 +18,7 @@ from .const import (
     CONF_AUDIO_PORT,
     CONF_AUTO_ANSWER,
     CONF_DEVICE_ACCOUNT,
+    CONF_DEVICE_SIP_PORT,
     CONF_HOST,
     CONF_IDLE_TIMEOUT,
     CONF_LOCAL_IP,
@@ -29,6 +30,7 @@ from .const import (
     CONF_VIDEO_PORT,
     DEFAULT_AUDIO_PORT,
     DEFAULT_AUTO_ANSWER,
+    DEFAULT_DEVICE_SIP_PORT,
     DEFAULT_IDLE_TIMEOUT,
     DEFAULT_MON_CODE,
     DEFAULT_PROXY_PORT,
@@ -58,6 +60,7 @@ def _user_schema(d: dict[str, Any]) -> vol.Schema:
             vol.Required(CONF_DEVICE_ACCOUNT, default=d.get(CONF_DEVICE_ACCOUNT, "")): str,
             vol.Required(CONF_PHONE_ACCOUNT, default=d.get(CONF_PHONE_ACCOUNT, "")): str,
             vol.Required(CONF_MON_CODE, default=d.get(CONF_MON_CODE, DEFAULT_MON_CODE)): str,
+            vol.Required(CONF_DEVICE_SIP_PORT, default=d.get(CONF_DEVICE_SIP_PORT, DEFAULT_DEVICE_SIP_PORT)): cv.port,
         }
     )
 
@@ -100,6 +103,7 @@ class DX482OptionsFlow(OptionsFlow):
         schema = vol.Schema(
             {
                 vol.Required(CONF_MON_CODE, default=cur.get(CONF_MON_CODE, DEFAULT_MON_CODE)): str,
+                vol.Required(CONF_DEVICE_SIP_PORT, default=cur.get(CONF_DEVICE_SIP_PORT, DEFAULT_DEVICE_SIP_PORT)): cv.port,
                 vol.Required(CONF_IDLE_TIMEOUT, default=cur.get(CONF_IDLE_TIMEOUT, DEFAULT_IDLE_TIMEOUT)): vol.All(vol.Coerce(int), vol.Range(min=5, max=600)),
                 vol.Required(CONF_AUTO_ANSWER, default=cur.get(CONF_AUTO_ANSWER, DEFAULT_AUTO_ANSWER)): bool,
                 vol.Required(CONF_RING_POLL, default=cur.get(CONF_RING_POLL, DEFAULT_RING_POLL)): bool,
