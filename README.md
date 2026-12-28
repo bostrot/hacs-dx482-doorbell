@@ -41,6 +41,25 @@ a captured real cloud session; details are in `vdp.py`.
 | Status | Device |
 |---|---|
 | Confirmed | 2easy / V-Tec **DX482** Wi-Fi monitor |
+| Partly working, reported by an owner | 2easy **DX470**, 2easy / DVC **DX471S** (details below) |
+
+### Reported by owners
+
+One report each, for exactly this unit and firmware. Other units with the same model
+number can differ.
+
+| | 2easy DX470 (Wi-Fi), firmware 1.0.0.x | DVC DX471S, firmware V1.8.3 |
+|---|---|---|
+| SIP port of the doorbell | 5069, after changing `[port]` in `sipcfg.cfg` from 5068 | 5068; changing `[port]` did not move it |
+| Call from Home Assistant, proxy login | works | works |
+| Live video | works, 320x240 | command acknowledged, picture not verified |
+| Snapshot, ring event | reported as working | not verified |
+| Unlock relay 1 | reported as working, door itself not verified | command acknowledged, door itself not verified |
+| Unlock relay 2 | not verified | not verified |
+| Light | **not available**, the doorbell does not answer the command | not verified |
+| "Doorbell connected" | works | stays off although calls work, cause still open |
+| Settings (numbers, selects) | reported as working | reported as working |
+| Two-way audio | not part of this integration | not part of this integration |
 
 ### Possibly working, not confirmed
 
@@ -48,12 +67,12 @@ The integration does not depend on anything DX482-specific: it impersonates the
 **VDP Connect** cloud (SIP registrar on udp/5068, media proxy on tcp/8850) and reads
 `sipcfg.cfg` over root FTP. Any Video-Tech unit that uses the VDP Connect app and
 points at the same vendor server should behave the same. None of these have been
-tested; reports (firmware version plus a sanitised `sipcfg.cfg`) are very welcome.
+tested by us; reports (firmware version plus a sanitised `sipcfg.cfg`) are very welcome.
 
 | Device | Notes |
 |---|---|
 | CDVI **CDV-47DX**, **CDV-470DX** | CDVI's UK rebrand of the 2easy Wi-Fi monitors. Manual names VDP Connect, a SIP config section and call divert. Most likely to work as-is. |
-| 2easy **DX471**, **DX470**, **DX47**, **DX439** | Previous-generation 2-wire Wi-Fi monitors. Firmware V1.8+ switched to VDP Connect with the "new media transmit protocol", which is what this integration speaks. Older firmware may still use plain SIP and will not work. |
+| 2easy **DX471**, **DX47**, **DX439**, and **DX470** / **DX471S** with other firmware than above | Previous-generation 2-wire Wi-Fi monitors. Firmware V1.8+ switched to VDP Connect with the "new media transmit protocol", which is what this integration speaks. Older firmware may still use plain SIP and not work, but the number alone does not decide it: one DX470 with 1.0.0.x does speak the protocol. |
 | 2easy **DH473** (VDP Connect variant) | 2025 hybrid 2-wire + IP monitor. Creates two SIP accounts (monitor and app), matching the `[account]` / `[divert]` setup fields. The Tuya variant will not work. |
 | 2easy-IX **IX471S**, **IX482** | Ethernet IP monitors supported by VDP Connect from firmware V1.8.1. The IX system runs its own LAN SIP server, so the server address, ports and config path may differ. |
 | Same units sold by Intelligent Home Online, DVC, 2easy.com.gr and other resellers | Different model numbers, identical hardware and firmware. |
@@ -69,7 +88,7 @@ speaks the same protocol as the DX482.
 - [ ] `/mnt/nand1-2/Settings/sipcfg.cfg` exists on the unit.
 - [ ] Inside it, `[server]` and `[serverIp]` point at `47.91.88.33:5068` (the vendor cloud).
 - [ ] It has an `[account]` line (`64…`) and a `[divert]` line (`6e…`).
-- [ ] Firmware is V1.8 or newer (Settings → About on the monitor).
+- [ ] Firmware is V1.8 or newer (Settings → About on the monitor). An older number does not rule a unit out.
 
 Jeatone, Anjielosmart and other Tuya-based intercoms fail the first box and are not
 candidates.
@@ -103,9 +122,32 @@ Confirmed devices get promoted to the table at the top of this section.
 | This Home Assistant host's LAN IP | pre-filled; must be reachable by the doorbell |
 | Doorbell SIP account | `[account]` in the doorbell's `sipcfg.cfg`, e.g. `64000002db48` |
 | Phone/divert SIP account | `[divert]` in `sipcfg.cfg`, e.g. `6e000002db48` |
-| Monitor code | the door station's *moncode* from the VDP Connect QR/account (commonly `0x34`) |
+| Monitor code | the door station's *moncode* from the VDP Connect QR/account, often `0x34`. This is not always the `[monCode]` value from `sipcfg.cfg`; see below |
+| SIP port of the doorbell | the UDP port the doorbell itself listens on, default `5069`; see below |
 
 `sipcfg.cfg` lives at `/mnt/nand1-2/Settings/sipcfg.cfg` on the doorbell (FTP or telnet, user `root`, empty password).
+
+Monitor code and both SIP ports can be changed later under **Configure**.
+
+#### Two different SIP ports
+
+| Setting | Default | Who listens there |
+|---|---|---|
+| SIP port of the doorbell | 5069 | the **doorbell**; Home Assistant calls it there for video and unlock |
+| SIP port of Home Assistant | 5068 | **Home Assistant**; the port in the doorbell's `[server]` line |
+
+The DX482 listens on 5069, a reported DX471S on 5068. If live view fails with
+*"doorbell did not answer / connect to proxy"*, look up the port: run `netstat -an` on the
+doorbell (telnet, user `root`, empty password) and take the `udp` line with 5068 or 5069.
+Do not rely on `[port]` in `sipcfg.cfg`: it does not match the real port on every model.
+The two numbers may be the same, because they belong to two different devices.
+
+#### Monitor code or `[monCode]`?
+
+The monitor code is sent to the doorbell to start video. Try `0x34` first, even if
+`[monCode]` in `sipcfg.cfg` says something else (for example `1000`), and leave the value in
+the file as it is. With a wrong code the doorbell may not answer (*"no ack for control
+sub=2"*), or it may answer and send no picture; the second case is noted in the log.
 
 ### Point the doorbell at Home Assistant (one-time)
 
@@ -123,7 +165,10 @@ Keep a copy of the original file. Restoring it (and rebooting) returns the doorb
 to the vendor cloud and the VDP Connect app. While pointed at Home Assistant the
 phone app does not work; use Home Assistant notifications and the camera instead.
 
-The "Doorbell connected" sensor turns on once the doorbell has registered.
+The "Doorbell connected" sensor turns on once the doorbell has registered, that is, once a
+SIP `REGISTER` from the configured doorbell IP has arrived since Home Assistant started.
+After a restart of Home Assistant this can take a while; rebooting the doorbell speeds it up.
+Live view and unlock do not depend on it, because Home Assistant calls the doorbell for them.
 
 ## Entities
 
@@ -131,7 +176,7 @@ The "Doorbell connected" sensor turns on once the doorbell has registered.
 |---|---|
 | `camera` | On demand: opening the view or taking a snapshot starts a call, logs the doorbell into the proxy and starts video. The call ends after the idle timeout (default 30 s) once nobody is watching. |
 | `button` Open door / Open door 2 | Relay pulse. Starts a short call if none is active. |
-| `button` Light | Door-station light (if fitted). Disabled by default. |
+| `button` Light | Door-station light (if fitted). Disabled by default. Not every firmware knows the command: the reported DX470 does not answer it (*"no ack for control sub=7"*). |
 | `button` Hang up | Ends the current call. Disabled by default. |
 | `event` Doorbell | `ring` |
 | `binary_sensor` Ringing | On for 5 s after a press |
@@ -237,6 +282,17 @@ automation:
 
 Home Assistant must be able to bind UDP 5068, TCP 8850 and UDP 30000/30002 (all
 configurable in options). The doorbell must be able to reach them (same LAN or routed).
+In the other direction, Home Assistant must reach the doorbell on its own SIP port (UDP 5069
+by default, also configurable) and, for the settings, on TCP 21 and 23.
+
+## Development
+
+```
+pip install -r requirements_test.txt
+python -m pytest
+```
+
+The tests use a simulated doorbell on the local machine and need no device.
 
 ## Credits
 
