@@ -41,7 +41,8 @@ a captured real cloud session; details are in `vdp.py`.
 | Status | Device |
 |---|---|
 | Confirmed | 2easy / V-Tec **DX482** Wi-Fi monitor |
-| Partly working, reported by an owner | 2easy **DX470**, 2easy / DVC **DX471S** (details below) |
+| Working, reported by an owner | 2easy / DVC **DX471S** (details below) |
+| Partly working, reported by an owner | 2easy **DX470** (details below) |
 
 ### Reported by owners
 
@@ -52,12 +53,12 @@ number can differ.
 |---|---|---|
 | SIP port of the doorbell | 5069, after changing `[port]` in `sipcfg.cfg` from 5068 | 5068; changing `[port]` did not move it |
 | Call from Home Assistant, proxy login | works | works |
-| Live video | works, 320x240 | command acknowledged, picture not verified |
-| Snapshot, ring event | reported as working | not verified |
-| Unlock relay 1 | reported as working, door itself not verified | command acknowledged, door itself not verified |
+| Live video | works, 320x240 | works, with monitor code `0x34` |
+| Snapshot, ring event | reported as working | reported as working |
+| Unlock relay 1 | reported as working, door itself not verified | works, opens the building door |
 | Unlock relay 2 | not verified | not verified |
 | Light | **not available**, the doorbell does not answer the command | not verified |
-| "Doorbell connected" | works | stays off although calls work, cause still open |
+| "Doorbell connected" | works | works |
 | Settings (numbers, selects) | reported as working | reported as working |
 | Two-way audio | not part of this integration | not part of this integration |
 
