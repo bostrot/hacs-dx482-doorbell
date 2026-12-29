@@ -18,6 +18,7 @@ what makes a ring call usable.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import random
 import re
@@ -89,6 +90,11 @@ class DX482Session:
     ) -> None:
         self.local_ip = local_ip
         self.device_ip = device_ip
+        try:  # the unit's address, in the form packets carry it
+            self._unit_addr: str | None = str(ipaddress.ip_address(device_ip.strip()))
+        except ValueError:
+            self._unit_addr = None  # a host name: senders cannot be told apart
+        self._strangers: set[str] = set()  # other senders already reported in the log
         self.device_user = device_user
         self.phone_user = phone_user
         self.mon_code = mon_code
@@ -195,9 +201,23 @@ class DX482Session:
             _LOGGER.debug("SIP -> %s: %s", addr, vdp.sip_first_line(data))
             self._sip.transport.sendto(data, addr)
 
+    def _from_unit(self, addr: Any) -> bool:
+        """Is this packet or connection from the doorbell?  Traffic from any other sender on
+        the network is ignored -- it could otherwise fake a ring, take over the control link,
+        or push a picture into a live view."""
+        if self._unit_addr is None or (addr and addr[0] == self._unit_addr):
+            return True
+        who = addr[0] if addr else "?"
+        if who not in self._strangers and len(self._strangers) < 20:
+            self._strangers.add(who)
+            _LOGGER.warning("Ignoring traffic from %s: it is not the doorbell (%s)", who, self.device_ip)
+        return False
+
     def _on_sip(self, data: bytes, addr: tuple[str, int]) -> None:
         if data.startswith(b"jaK") or len(data) < 12:
             return  # doorbell keepalive
+        if not self._from_unit(addr):
+            return
         text = data.decode("utf-8", "replace")
         first = vdp.sip_first_line(data)
         _LOGGER.debug("SIP <- %s: %s", addr, first)
@@ -340,6 +360,9 @@ class DX482Session:
     # ------------------------------------------------------------------ media proxy (tcp/8850)
     async def _on_proxy_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
+        if not self._from_unit(peer):
+            writer.close()
+            return
         _LOGGER.debug("proxy client %s", peer)
         if self._proxy_writer is not None and not self._proxy_writer.is_closing():
             self._proxy_writer.close()
@@ -430,6 +453,8 @@ class DX482Session:
     # ------------------------------------------------------------------ RTP -> H.264 fan-out
     def _on_rtp(self, kind: str, data: bytes, addr) -> None:
         if kind != "video":
+            return
+        if not self._from_unit(addr):
             return
         self.rtp_video_packets += 1
         self.last_rtp_at = time.time()
