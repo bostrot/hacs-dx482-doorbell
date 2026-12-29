@@ -62,9 +62,10 @@ class DX482Camera(DX482Entity, Camera):
         return image or self._last_image
 
     async def handle_async_mjpeg_stream(self, request: web.Request) -> web.StreamResponse | None:
+        session = self.session  # gone from the entry if it is reloaded while we stream
         try:
             await self._ensure_video()
-            port, src = await self.session.add_consumer()
+            port, src = await session.add_consumer()
         except (TimeoutError, ConnectionError, OSError) as err:
             _LOGGER.warning("Live view failed: %s", err)
             return None
@@ -75,4 +76,4 @@ class DX482Camera(DX482Entity, Camera):
             return await async_aiohttp_proxy_stream(self.hass, request, reader, get_ffmpeg_manager(self.hass).ffmpeg_stream_content_type)
         finally:
             await stream.close()
-            self.session.remove_consumer(port)
+            session.remove_consumer(port)

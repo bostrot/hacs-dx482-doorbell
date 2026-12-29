@@ -236,7 +236,8 @@ switch this off.
 
 Off by default. When enabled (Configure → options), a ring is answered immediately so
 the camera and unlock are usable during the ring. The doorbell then behaves as if a
-phone picked up.
+phone picked up. If no picture arrives, it is requested once more; if that fails too, the log
+says why. The ring event itself never waits for the picture.
 
 ### Ring chime on speakers
 

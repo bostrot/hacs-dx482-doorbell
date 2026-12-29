@@ -34,9 +34,12 @@ class FakeDoorbell(asyncio.DatagramProtocol):
 
     def __init__(self) -> None:
         self.session: DX482Session | None = None
+        self.events: list[str] = []
+        self.received: list[str] = []
         self.invites: list[str] = []
         self.commands: list[int] = []
         self.command_received = asyncio.Event()
+        self.answer_calls = True
         self.auto_ack = True
         self.ack_delay = 0.05
         self.send_picture = False
@@ -57,9 +60,12 @@ class FakeDoorbell(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr) -> None:
         text = data.decode()
+        self.received.append(text)
         if not text.startswith("INVITE"):
             return
         self.invites.append(text)
+        if not self.answer_calls:
+            return
         keep = [
             line for line in text.split("\r\n")
             if re.match(r"(Via|From|To|Call-ID|CSeq):", line)
@@ -80,6 +86,35 @@ class FakeDoorbell(asyncio.DatagramProtocol):
                 self.command_received.set()
                 if self.auto_ack:
                     self._spawn(self._answer(sub, writer))
+
+    def ring(self, call_id: str = "ring-1") -> None:
+        """Press the button: the doorbell calls us. It never confirms our answer with an ACK."""
+        self._to_session("INVITE", call_id)
+
+    def cancel_ring(self, call_id: str = "ring-1") -> None:
+        self._to_session("CANCEL", call_id)
+
+    def bye(self, call_id: str) -> None:
+        self._to_session("BYE", call_id)
+
+    def _to_session(self, method: str, call_id: str) -> None:
+        self.transport.sendto(
+            (
+                f"{method} sip:6e0000000000@{HOST} SIP/2.0\r\n"
+                f"Via: SIP/2.0/UDP {HOST}:{self.port};branch=z9hG4bK{call_id}\r\n"
+                f"From: <sip:640000000000@{HOST}>;tag=1\r\nTo: <sip:6e0000000000@{HOST}>\r\n"
+                f"Call-ID: {call_id}\r\nCSeq: 1 {method}\r\n\r\n"
+            ).encode(),
+            (HOST, self.session.sip_port),
+        )
+
+    def log_in(self) -> None:
+        """Open the proxy link; a doorbell with an open link replaces it."""
+        self._spawn(self.link())
+
+    @property
+    def last_call_id(self) -> str:
+        return re.search(r"^Call-ID: (.*?)\r?$", self.invites[-1], re.M)[1]
 
     async def _answer(self, sub: int, writer: asyncio.StreamWriter) -> None:
         await asyncio.sleep(self.ack_delay)
@@ -116,6 +151,8 @@ async def doorbell(socket_enabled):
         audio_port=free_port(socket.SOCK_DGRAM),
         video_port=free_port(socket.SOCK_DGRAM),
         device_sip_port=fake.port,
+        auto_answer=True,
+        on_event=lambda event, data: fake.events.append(event),
     )
     fake.session = session
     await session.start()

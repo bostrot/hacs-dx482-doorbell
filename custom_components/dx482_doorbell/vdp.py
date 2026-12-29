@@ -211,6 +211,7 @@ class Dialog:
     to_tag: str = ""
     remote_addr: tuple[str, int] | None = None
     established: bool = False
+    linked: bool = False  # the doorbell opened a proxy link for this call
 
     def _headers(self, method: str, cseq: int, to_extra: str = "") -> str:
         via_host = self.contact.split("@", 1)[1].rstrip(">")

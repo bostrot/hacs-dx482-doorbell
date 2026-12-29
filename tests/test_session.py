@@ -147,8 +147,15 @@ async def test_missing_ack_with_picture_is_no_error(doorbell, monkeypatch) -> No
 
 async def test_auto_video_places_no_call(doorbell) -> None:
     """The ring is already over: starting video for it must not call the doorbell."""
-    await doorbell.session._auto_video()
+    session = doorbell.session
+    session.auto_answer = True
+    doorbell.ring("over")
+    doorbell.cancel_ring("over")
+    await asyncio.sleep(0.05)
+    doorbell.log_in()
+    await asyncio.sleep(0.1)
     assert doorbell.invites == []
+    assert doorbell.commands == []
 
 
 async def test_answered_ring_starts_video_without_sip_ack(doorbell) -> None:
