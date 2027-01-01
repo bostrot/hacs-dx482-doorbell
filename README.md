@@ -296,6 +296,9 @@ python -m pytest
 
 The tests use a simulated doorbell on the local machine and need no device.
 
+## Chat
+Questions or ideas? Join the Matrix room for all bostrot projects: [#bostrot:matrix.aachen.dev](https://matrix.to/#/#bostrot:matrix.aachen.dev). Please report bugs as issues.
+
 ## Credits
 
 Reverse engineering of the DX482 firmware and the VDP Connect app; no vendor code is included.
