@@ -151,6 +151,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: DX482ConfigEntry) -> boo
     try:
         await session.start()
     except OSError as err:
+        await session.stop()  # give back the ports that were bound before the one that failed
         raise ConfigEntryNotReadyError(f"cannot bind local ports: {err}") from err
 
     device_config = DeviceConfig(cfg[CONF_HOST])
